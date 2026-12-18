@@ -39,6 +39,7 @@ $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}courserelay_completions" );
 // Delete options
 delete_option( 'courserelay_settings' );
 delete_option( 'courserelay_db_version' );
+delete_option( 'courserelay_htaccess_revision' );
 
 // Remove uploaded content folder using WP_Filesystem
 $courserelay_upload_dir  = wp_upload_dir();

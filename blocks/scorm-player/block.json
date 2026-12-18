@@ -1,6 +1,7 @@
 {
     "apiVersion": 3,
     "name": "courserelay/scorm-player",
+    "version": "1.1.2",
     "title": "SCORM Content",
     "category": "embed",
     "icon": "welcome-learn-more",

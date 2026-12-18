@@ -2,8 +2,8 @@
 Contributors: justaddwater
 Tags: scorm, learndash, lms, elearning, scorm player
 Requires at least: 5.8
-Tested up to: 7.1
-Stable tag: 1.1.1
+Tested up to: 7.2
+Stable tag: 1.1.2
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -99,6 +99,10 @@ Tested with Articulate Storyline 360, Articulate Rise 360, Adobe Captivate, iSpr
 
 No. CourseRelay handles upload, content serving, the SCORM runtime and LearnDash completion on its own. No companion plugin and no LRS subscription.
 
+= I already use GrassBlade or Uncanny Toolkit. Can I move to CourseRelay? =
+
+Yes. CourseRelay reads standard SCORM 1.2 and SCORM 2004 packages, so the same course files work without re-exporting from your authoring tool. Completion records held by another plugin are not imported, so learners who are part-way through will begin a new SCORM session. If you need help moving a large catalogue, get in touch through [justaddwater.in](https://justaddwater.in/).
+
 = Does this work without LearnDash? =
 
 CourseRelay is built for LearnDash lessons and topics. LearnDash must be active for the supported completion workflow.
@@ -157,8 +161,29 @@ Use the support forum on this page for questions about the plugin. For bug repor
 
 == Changelog ==
 
+= 1.1.2 =
+* Fix: lesson pages no longer send a completion check every 3 seconds, which could exhaust CPU and memory limits on shared hosting.
+* The SCORM player now tells the lesson page as soon as the server confirms completion, so the step unlocks without waiting for a poll.
+* The fallback completion check runs every 15 seconds, never overlaps a check that is still running, and pauses while the browser tab is hidden.
+* Lessons with several SCORM packages are checked in one request instead of one per package.
+* Fix: packages that commit many times a second no longer flood the server. Commits are combined into at most one every 2 seconds, never overlap, and are skipped when nothing has changed. Saves now reach the server in order, so a resume point can no longer move backwards, and unsaved progress is sent when the learner leaves the page.
+* Fix: progress such as the video position keeps saving after a package reports completion, so a learner who rewatches resumes at the right point.
+* Fix: the exact final position is now saved when the learner closes the popup player, closes the tab or leaves the page. Closing the popup no longer ends the session before the content saves its last position, and the final save is sent with sendBeacon because browsers block ordinary requests from closing pages.
+* Fix: SCORM 1.2 packages that report `cmi.score.scaled` as a percentage (for example 100 instead of 1.0) no longer store a score of 10000, and a score of 10000 saved by an earlier version is corrected the next time the package reports its score.
+* New `courserelay_poll_interval` filter (seconds) for developers to tune the fallback check. The minimum is 5 seconds, and 0 turns it off.
+* Security: uploaded packages are now rejected if any part of a file name is a PHP extension (for example `file.php.jpg`), or if the name ends in a dot. `.pht`, `.phps` and `.shtml` files are also blocked.
+* Security: rewritten `.htaccess` rules for the SCORM content folder. They now work on both Apache 2.2 and 2.4, so servers without the compatibility module no longer return a 500 error for SCORM content. They also block disguised PHP files on servers that map PHP with AddHandler.
+* Existing installs update their `.htaccess` files automatically after this update. Files that CourseRelay did not create are left unchanged.
+* Fix: deleting a package now checks its folder strictly against the CourseRelay uploads folder.
+* Fix: LiteSpeed Cache private (logged-in) cache is now purged on completion. Earlier versions used a misspelled hook name, so learners could see a stale "complete the previous lesson" message. All steps in the course are now purged, not only the current lesson and the course page.
+* Fix: the SCORM Content block's scripts and styles are now versioned with the plugin, so browsers and caches load the new files after an update.
+
 = 1.1.1 =
 * Fixed Popup Modal progress details and Resume button; restored the display-mode option and improved SCORM data persistence.
+* Fix: progress details now display correctly in the popup modal player.
+* Fix: the Resume button in the popup modal player works again.
+* Minor fixes to the Display Mode option in the block settings.
+* SCORM runtime data is saved more reliably.
 
 = 1.1.0 =
 * New: Display Mode option in the SCORM Content block. Choose Same Page (Embedded), Popup (Modal Window), Full Screen Player (New Tab) or Full Screen Player (Same Tab).
@@ -181,6 +206,12 @@ Use the support forum on this page for questions about the plugin. For bug repor
 * Cache purge support for LiteSpeed, WP Rocket, W3 Total Cache and WP Super Cache.
 
 == Upgrade Notice ==
+
+= 1.1.2 =
+Greatly reduces server load from completion checks and from packages that commit very often, which could take shared hosting down. Also tightens protection against disguised PHP files in uploaded packages. Recommended for all users.
+
+= 1.1.1 =
+Fixes the popup modal player's progress display and Resume button, and makes SCORM data saving more reliable.
 
 = 1.1.0 =
 Adds popup and full screen display modes, and fixes completion tracking for lessons with a single SCORM package.

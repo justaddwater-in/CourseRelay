@@ -169,6 +169,9 @@ class CourseRelay_Runtime {
 			// called by the SCORM JS API, not a submitted form), so the nonce is
 			// handed to the JS runtime here and sent back with every AJAX call.
 			'nonce'         => wp_create_nonce( 'courserelay_runtime' ),
+			// Origin of the lesson page that embeds this launch page. The runtime
+			// posts its completion notice to this exact origin, never to '*'.
+			'parent_origin' => self::url_origin( home_url( '/' ) ),
 		);
 
 		$src = esc_url( $pkg->src );
@@ -255,6 +258,25 @@ class CourseRelay_Runtime {
 		exit;
 	}
 
+	/**
+	 * Scheme, host and port of a URL, in the form browsers use for
+	 * postMessage origins (e.g. https://example.com or http://localhost:8080).
+	 */
+	public static function url_origin( $url ) {
+		$parts = wp_parse_url( $url );
+		if ( empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+			return '';
+		}
+		$scheme = strtolower( $parts['scheme'] );
+		$origin = $scheme . '://' . strtolower( $parts['host'] );
+		// Browsers omit the default port from an origin, so must we.
+		$port = isset( $parts['port'] ) ? (int) $parts['port'] : 0;
+		if ( $port && ! ( ( 'https' === $scheme && 443 === $port ) || ( 'http' === $scheme && 80 === $port ) ) ) {
+			$origin .= ':' . $port;
+		}
+		return $origin;
+	}
+
 	// ── COMMIT ─────────────────────────────────────────────────────────────────
 
 	public static function handle_commit() {
@@ -335,7 +357,7 @@ class CourseRelay_Runtime {
 				CourseRelay_DB::set_scorm_data( $content_id, $registration_id, $var_key, $var_value, $user->ID );
 			}
 			self::maybe_complete( $content_id, $registration_id, $user->ID, $data, $keys, $scorm_version, $post_id );
-			echo wp_json_encode( 'Commit Success' );
+			echo wp_json_encode( array( 'status' => 'Commit Success', 'completed' => true ) );
 			exit;
 		}
 
@@ -358,10 +380,12 @@ class CourseRelay_Runtime {
 			}
 		}
 
-		// Check completion on every commit (handles packages that never call Finish)
-		self::maybe_complete( $content_id, $registration_id, $user->ID, $data, $keys, $scorm_version, $post_id );
+		// Check completion on every commit (handles packages that never call Finish).
+		// The result goes back to the runtime so it can tell the lesson page
+		// straight away instead of the lesson page polling for it.
+		$completed = self::maybe_complete( $content_id, $registration_id, $user->ID, $data, $keys, $scorm_version, $post_id );
 
-		echo wp_json_encode( 'Commit Success' );
+		echo wp_json_encode( array( 'status' => 'Commit Success', 'completed' => (bool) $completed ) );
 		exit;
 	}
 
@@ -449,9 +473,9 @@ class CourseRelay_Runtime {
 		}
 
 		// Try completion
-		self::maybe_complete( $content_id, $registration_id, $user->ID, $data, $keys, $scorm_version, $post_id );
+		$completed = self::maybe_complete( $content_id, $registration_id, $user->ID, $data, $keys, $scorm_version, $post_id );
 
-		echo wp_json_encode( 'Finish Success' );
+		echo wp_json_encode( array( 'status' => 'Finish Success', 'completed' => (bool) $completed ) );
 		exit;
 	}
 
@@ -460,6 +484,8 @@ class CourseRelay_Runtime {
 	/**
 	 * Check if SCORM data indicates completion and trigger LearnDash if so.
 	 * Called from both commit and finish.
+	 *
+	 * @return bool True when a completion record exists for this package.
 	 */
 	public static function maybe_complete( $content_id, $registration_id, $user_id, $data, $keys, $scorm_version, $source_post_id = 0 ) {
 		self::log( "maybe_complete: content=$content_id reg=$registration_id user=$user_id" );
@@ -467,11 +493,11 @@ class CourseRelay_Runtime {
 		$pkg = CourseRelay_Package::get_package( $content_id );
 		if ( ! $pkg ) {
 			self::log( 'maybe_complete: package not found — aborting.' );
-			return;
+			return false;
 		}
 		if ( ! $pkg->completion_tracking ) {
 			self::log( 'maybe_complete: completion_tracking disabled — aborting.' );
-			return;
+			return false;
 		}
 
 		// All completion types trigger the LearnDash mark-complete on SCORM completion.
@@ -501,7 +527,7 @@ class CourseRelay_Runtime {
 
 		if ( ! in_array( $final_status, array( 'passed', 'completed' ), true ) ) {
 			self::log( 'maybe_complete: not a completion status — skipping.' );
-			return;
+			return false;
 		}
 
 		$score = isset( $data[ $score_key ] ) && $data[ $score_key ] !== ''
@@ -590,6 +616,7 @@ class CourseRelay_Runtime {
 		}
 
 		self::log( "maybe_complete: done. user=$user_id content=$content_id status=$final_status score=$score post=$post_id" );
+		return true;
 	}
 
 	/**

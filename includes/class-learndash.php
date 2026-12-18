@@ -147,6 +147,10 @@ class CourseRelay_LearnDash
 				'post_id' => $post->ID,
 				'ajax_url' => admin_url('admin-ajax.php'),
 				'nonce' => wp_create_nonce('courserelay_check'),
+				'poll_interval' => self::get_poll_interval($post->ID),
+				// The SCORM launch page is served from admin-ajax.php, so its
+				// completion messages arrive from the admin origin.
+				'launch_origin' => CourseRelay_Runtime::url_origin(admin_url('admin-ajax.php')),
 				'is_completed' => $is_completed,
 				'next_url' => self::get_next_step_url($post->ID),
 				'types' => array(
@@ -157,6 +161,26 @@ class CourseRelay_LearnDash
 				),
 			)
 		);
+	}
+
+	/**
+	 * Fallback poll interval for the lesson-page completion watcher, in ms.
+	 *
+	 * Completion normally arrives as an event from the SCORM runtime, so the
+	 * poll is only a safety net. Sites can tune it with the
+	 * 'courserelay_poll_interval' filter (seconds). Values below 5 are raised
+	 * to 5; returning 0 turns the fallback poll off entirely.
+	 *
+	 * @param int $post_id LearnDash step being viewed.
+	 * @return int Milliseconds, or 0 when polling is disabled.
+	 */
+	private static function get_poll_interval($post_id)
+	{
+		$seconds = (int) apply_filters('courserelay_poll_interval', 15, $post_id);
+		if ($seconds <= 0) {
+			return 0;
+		}
+		return max(5, $seconds) * 1000;
 	}
 
 	// ── CSS Enqueue Helpers ───────────────────────────────────────────────────
@@ -346,13 +370,36 @@ class CourseRelay_LearnDash
 			wp_send_json_error(__('Login required.', 'courserelay'), 403);
 		}
 
-		$content_id = isset($_POST['content_id']) ? absint($_POST['content_id']) : 0;
-		$post_id = isset($_POST['post_id']) ? absint($_POST['post_id']) : 0;
-		if (!$content_id || !CourseRelay_Runtime::user_can_access_content($content_id, get_current_user_id(), $post_id)) {
+		// One request checks every package in the step. 'content_id' is still
+		// accepted so a page cached with the previous script keeps working.
+		$content_ids = array();
+		if (isset($_POST['content_ids'])) {
+			// map_deep() sanitizes every level; then keep top-level IDs only, so a
+			// nested array is dropped instead of being read as ID 1.
+			$content_ids = array_filter((array) map_deep(wp_unslash($_POST['content_ids']), 'absint'), 'is_int');
+		} elseif (isset($_POST['content_id'])) {
+			$content_ids = array(absint($_POST['content_id']));
+		}
+		$content_ids = array_values(array_unique(array_filter($content_ids)));
+		$post_id     = isset($_POST['post_id']) ? absint($_POST['post_id']) : 0;
+		$user_id     = get_current_user_id();
+
+		if (empty($content_ids) || count($content_ids) > 20) {
 			wp_send_json_error(__('Access denied.', 'courserelay'), 403);
 		}
+		foreach ($content_ids as $content_id) {
+			if (!CourseRelay_Runtime::user_can_access_content($content_id, $user_id, $post_id)) {
+				wp_send_json_error(__('Access denied.', 'courserelay'), 403);
+			}
+		}
 
-		$completed = self::is_content_completed($content_id);
+		$completed = true;
+		foreach ($content_ids as $content_id) {
+			if (!self::is_content_completed($content_id, $user_id)) {
+				$completed = false;
+				break;
+			}
+		}
 		wp_send_json_success(array('completed' => $completed));
 	}
 
@@ -471,6 +518,22 @@ class CourseRelay_LearnDash
 	 *   - Cloudflare (cloudflare_purge_by_url via CF plugin)
 	 *   - Generic (clean_post_cache)
 	 */
+	/**
+	 * IDs of the lessons, topics and quizzes in a course, capped so a very
+	 * large course cannot make one completion request purge thousands of URLs.
+	 *
+	 * @param int $course_id LearnDash course.
+	 * @return int[]
+	 */
+	private static function get_course_step_ids($course_id)
+	{
+		if (!$course_id || !function_exists('learndash_get_course_steps')) {
+			return array();
+		}
+		$steps = array_map('absint', (array) learndash_get_course_steps($course_id));
+		return array_slice(array_values(array_unique(array_filter($steps))), 0, 200);
+	}
+
 	private static function purge_cache($user_id, $post_id, $course_id)
 	{
 		CourseRelay_Runtime::log("purge_cache: post=$post_id course=$course_id user=$user_id");
@@ -485,9 +548,19 @@ class CourseRelay_LearnDash
 				// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- intentionally firing LiteSpeed Cache's own hook, not defining a new one.
 				do_action('litespeed_purge_post', $course_id);
 			}
-			// Purge the user's private cache (ESI blocks etc.)
+			// Completing a step changes what the course's other steps show (the
+			// next lesson unlocks), so purge every step, not just this one.
+			foreach (self::get_course_step_ids($course_id) as $step_id) {
+				if ((int) $step_id !== (int) $post_id) {
+					// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- intentionally firing LiteSpeed Cache's own hook, not defining a new one.
+					do_action('litespeed_purge_post', (int) $step_id);
+				}
+			}
+			// Purge private (logged-in) cache entries. The hook is
+			// litespeed_purge_private_all; earlier versions fired a misspelled
+			// name that LiteSpeed never handled.
 			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- intentionally firing LiteSpeed Cache's own hook, not defining a new one.
-			do_action('litespeed_purge_all_private');
+			do_action('litespeed_purge_private_all');
 			CourseRelay_Runtime::log('purge_cache: LiteSpeed purged.');
 		}
 
