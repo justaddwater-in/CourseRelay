@@ -1,9 +1,9 @@
 /**
  * CourseRelay — SCORM block popup (modal) player.
  *
- * Opens the SCORM launch page in a full-window dialog. Closing the dialog ends
- * the SCORM session first (so the final data is saved), then tells the lesson
- * page to re-check completion.
+ * Opens the SCORM launch page in a full-window dialog. Closing the dialog
+ * unloads the SCORM content so it saves its own final state, then tells the
+ * lesson page to re-check completion.
  *
  * GPL-2.0+
  */
@@ -14,27 +14,15 @@
 	var frame = null;
 	var lastFocus = null;
 
-	function endSession() {
-		// The launch page (same origin) exposes the SCORM API; finish it so the
-		// last SetValue data is persisted before the iframe is removed.
-		try {
-			var w = frame && frame.contentWindow;
-			if ( ! w ) {
-				return;
-			}
-			if ( w.API && typeof w.API.LMSFinish === 'function' ) {
-				w.API.LMSFinish( '' );
-			} else if ( w.API_1484_11 && typeof w.API_1484_11.Terminate === 'function' ) {
-				w.API_1484_11.Terminate( '' );
-			}
-		} catch ( e ) {}
-	}
-
 	function close() {
 		if ( ! overlay ) {
 			return;
 		}
-		endSession();
+		// Removing the frame unloads the SCORM content first, so it can save its
+		// exact final state (e.g. the video position) and finish the session
+		// itself. The player sends that final save even while the frame is going
+		// away, and saves anything the content left unsaved. Finishing the
+		// session from here first would make the player reject that last save.
 		document.removeEventListener( 'keydown', onKeydown, true );
 		overlay.parentNode.removeChild( overlay );
 		overlay = null;
@@ -43,7 +31,11 @@
 		if ( lastFocus && typeof lastFocus.focus === 'function' ) {
 			lastFocus.focus();
 		}
+		// Re-check completion now, and again once the final save has landed.
 		window.dispatchEvent( new CustomEvent( 'courserelay:closed' ) );
+		setTimeout( function () {
+			window.dispatchEvent( new CustomEvent( 'courserelay:closed' ) );
+		}, 2000 );
 	}
 
 	function onKeydown( e ) {
@@ -130,10 +122,4 @@
 		}
 	} );
 
-	// Best effort if the learner leaves the page while the popup is open.
-	window.addEventListener( 'pagehide', function () {
-		if ( overlay ) {
-			endSession();
-		}
-	} );
 }() );

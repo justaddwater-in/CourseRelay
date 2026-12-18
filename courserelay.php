@@ -1,9 +1,9 @@
 <?php
 /**
- * Plugin Name: CourseRelay
+ * Plugin Name: CourseRelay - SCORM Support for LearnDash LMS
  * Plugin URI:  https://github.com/justaddwater-in/CourseRelay
  * Description: Complete SCORM player for LearnDash. Upload SCORM packages, embed them in lessons, and track completion. No external LRS required.
- * Version:     1.1.1
+ * Version:     1.1.2
  * Author:      Justaddwater
  * Author URI:  https://justaddwater.in
  * License:     GPL-2.0+
@@ -18,7 +18,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────────
-define( 'COURSERELAY_VERSION', '1.1.1' );
+define( 'COURSERELAY_VERSION', '1.1.2' );
 define( 'COURSERELAY_FILE', __FILE__ );
 define( 'COURSERELAY_DIR', plugin_dir_path( __FILE__ ) );
 define( 'COURSERELAY_URL', plugin_dir_url( __FILE__ ) );
@@ -59,24 +59,13 @@ register_activation_hook( __FILE__, 'courserelay_activate' );
 function courserelay_activate() {
 	CourseRelay_DB::install();
 
-	// Protect the SCORM uploads directory from PHP execution
-	$upload_dir = wp_upload_dir();
-	$scorm_dir  = trailingslashit( $upload_dir['basedir'] ) . 'courserelay';
-	$htaccess   = $scorm_dir . '/.htaccess';
+	// Protect the SCORM uploads directory from PHP execution (Apache/LiteSpeed).
+	// Existing installs are brought up to date by CourseRelay_Package::maybe_upgrade_htaccess().
+	$scorm_dir = CourseRelay_Package::content_root();
 	if ( ! is_dir( $scorm_dir ) ) {
 		wp_mkdir_p( $scorm_dir );
 	}
-	if ( ! file_exists( $htaccess ) ) {
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-		file_put_contents(
-			$htaccess,
-			"# CourseRelay: prevent PHP execution in SCORM content directory\n" .
-			"<FilesMatch \"\\.ph(p[2-9]?|tml)$\">\n" .
-			"    Require all denied\n" .
-			"    Deny from all\n" .
-			"</FilesMatch>\n"
-		);
-	}
+	CourseRelay_Package::write_htaccess( $scorm_dir );
 
 	flush_rewrite_rules();
 }

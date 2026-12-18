@@ -7,8 +7,136 @@ class CourseRelay_Package {
 
 	const POST_TYPE = 'courserelay_content';
 
+	/**
+	 * Revision of the .htaccess rules below. Bump it whenever the rules change
+	 * so existing installs rewrite their files on the next request.
+	 */
+	const HTACCESS_REVISION = 2;
+
 	public static function init() {
 		add_action( 'init', array( __CLASS__, 'register_post_type' ) );
+		add_action( 'init', array( __CLASS__, 'maybe_upgrade_htaccess' ) );
+	}
+
+	// ── Server-side execution protection ───────────────────────────────────────
+
+	/**
+	 * PHP handler extensions. Matched anywhere in a file name, not only at the
+	 * end, because Apache servers configured with AddHandler run "x.php.jpg".
+	 */
+	const PHP_EXTENSION_PATTERN = '/^(?:php[0-9]*|pht|phtm|phtml|phar|phps|phpt)$/';
+
+	/** Other server-side extensions, blocked as the final extension only. */
+	const OTHER_BLOCKED_EXTENSIONS = array( 'cgi', 'pl', 'py', 'sh', 'shtml' );
+
+	/** Server configuration files a package must never ship. */
+	const PROTECTED_NAMES = array( '.htaccess', '.user.ini', 'web.config' );
+
+	/**
+	 * Whether a file name from a SCORM package could run as server-side code.
+	 *
+	 * Checks every dot-separated part for PHP extensions (catches
+	 * "shell.php.jpg"), and ignores trailing dots and spaces that some
+	 * filesystems drop (catches "shell.php.").
+	 */
+	public static function is_blocked_filename( $name ) {
+		$name = strtolower( rtrim( basename( (string) $name ), ". \t" ) );
+		if ( '' === $name ) {
+			return false;
+		}
+
+		$parts = explode( '.', $name );
+		array_shift( $parts ); // The part before the first dot is the base name.
+		foreach ( $parts as $part ) {
+			if ( preg_match( self::PHP_EXTENSION_PATTERN, $part ) ) {
+				return true;
+			}
+		}
+
+		$extension = end( $parts );
+		return false !== $extension && in_array( $extension, self::OTHER_BLOCKED_EXTENSIONS, true );
+	}
+
+	/**
+	 * .htaccess rules for SCORM content folders.
+	 *
+	 * Apache and LiteSpeed only; nginx and IIS ignore .htaccess, which is why
+	 * extraction rejects executable files in the first place. The access rules
+	 * are wrapped for Apache 2.4 (mod_authz_core) and 2.2 separately, because
+	 * an unguarded directive from the wrong version is a 500 error for every
+	 * file in the folder.
+	 */
+	public static function htaccess_rules() {
+		return "# BEGIN CourseRelay\n" .
+			"# Blocks server-side scripts in SCORM content. Managed by CourseRelay.\n" .
+			"<FilesMatch \"(?i)\\.(?:php[0-9]*|pht|phtm|phtml|phar|phps|phpt)(?:\\.|$)\">\n" .
+			"\t<IfModule mod_authz_core.c>\n" .
+			"\t\tRequire all denied\n" .
+			"\t</IfModule>\n" .
+			"\t<IfModule !mod_authz_core.c>\n" .
+			"\t\tOrder allow,deny\n" .
+			"\t\tDeny from all\n" .
+			"\t</IfModule>\n" .
+			"</FilesMatch>\n" .
+			"# END CourseRelay\n";
+	}
+
+	/** Root folder that holds every extracted SCORM package. */
+	public static function content_root() {
+		$upload_dir = wp_upload_dir();
+		return trailingslashit( $upload_dir['basedir'] ) . 'courserelay';
+	}
+
+	/**
+	 * Write the .htaccess into a folder, but never overwrite a file that
+	 * CourseRelay did not write (a site may have its own rules there).
+	 *
+	 * @return bool True when the folder holds the current rules afterwards.
+	 */
+	public static function write_htaccess( $dir ) {
+		$file = trailingslashit( $dir ) . '.htaccess';
+		if ( file_exists( $file ) ) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading a local file we may have written.
+			$existing = (string) file_get_contents( $file );
+			if ( self::htaccess_rules() === $existing ) {
+				return true;
+			}
+			if ( 0 !== strpos( $existing, '# CourseRelay' ) && 0 !== strpos( $existing, '# BEGIN CourseRelay' ) ) {
+				return false;
+			}
+		}
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		return false !== file_put_contents( $file, self::htaccess_rules() );
+	}
+
+	/**
+	 * Bring .htaccess files on existing installs up to the current rules.
+	 *
+	 * The activation hook does not run on plugin updates, so without this the
+	 * rules written by older versions would stay in place indefinitely. Runs
+	 * once per rules revision; the option is autoloaded, so the check costs
+	 * nothing on normal requests.
+	 */
+	public static function maybe_upgrade_htaccess() {
+		if ( (int) get_option( 'courserelay_htaccess_revision', 0 ) >= self::HTACCESS_REVISION ) {
+			return;
+		}
+		// Record the attempt first so a read-only filesystem is not retried
+		// on every request. Activation writes the root file again regardless.
+		update_option( 'courserelay_htaccess_revision', self::HTACCESS_REVISION );
+
+		$root = self::content_root();
+		if ( ! is_dir( $root ) ) {
+			return;
+		}
+		if ( ! self::write_htaccess( $root ) ) {
+			CourseRelay_Runtime::log( 'maybe_upgrade_htaccess: could not update ' . $root . '/.htaccess' );
+		}
+		foreach ( (array) glob( trailingslashit( $root ) . '*', GLOB_ONLYDIR ) as $package_dir ) {
+			if ( file_exists( trailingslashit( $package_dir ) . '.htaccess' ) ) {
+				self::write_htaccess( $package_dir );
+			}
+		}
 	}
 
 	public static function register_post_type() {
@@ -212,9 +340,6 @@ class CourseRelay_Package {
 		}
 		$real_content_path = untrailingslashit( wp_normalize_path( $real_content_path ) );
 
-		$protected_names = array( '.htaccess', '.user.ini', 'web.config' );
-		$blocked_extensions = array( 'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'phar', 'cgi', 'pl', 'py', 'sh' );
-
 		for ( $i = 0; $i < $zip->numFiles; $i++ ) {
 			$entry_name = $zip->getNameIndex( $i );
 			if ( false === $entry_name || '' === $entry_name || false !== strpos( $entry_name, "\0" ) ) {
@@ -254,7 +379,7 @@ class CourseRelay_Package {
 			}
 
 			$entry_basename = strtolower( basename( $normalized_entry ) );
-			if ( in_array( $entry_basename, $protected_names, true ) ) {
+			if ( in_array( rtrim( $entry_basename, ". \t" ), self::PROTECTED_NAMES, true ) ) {
 				$zip->close();
 				self::rmdir_recursive( $content_path );
 				return array(
@@ -263,8 +388,7 @@ class CourseRelay_Package {
 				);
 			}
 
-			$extension = strtolower( pathinfo( $entry_basename, PATHINFO_EXTENSION ) );
-			if ( $extension && in_array( $extension, $blocked_extensions, true ) ) {
+			if ( self::is_blocked_filename( $entry_basename ) ) {
 				$zip->close();
 				self::rmdir_recursive( $content_path );
 				return array(
@@ -328,16 +452,9 @@ class CourseRelay_Package {
 
 		// Apache protection is defense in depth only; executable server-side
 		// extensions and server configuration files were already rejected.
-		$htaccess = $content_path . DIRECTORY_SEPARATOR . '.htaccess';
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-		file_put_contents(
-			$htaccess,
-			"# CourseRelay: block server-side execution in SCORM content\n" .
-			"<FilesMatch \"\\.(?:phps?|phtml|phar|php[0-9]*)$\">\n" .
-			"    Require all denied\n" .
-			"    Deny from all\n" .
-			"</FilesMatch>\n"
-		);
+		// The root folder gets the rules too, in case activation never wrote them.
+		self::write_htaccess( $base );
+		self::write_htaccess( $content_path );
 
 		return array(
 			'success'      => true,
@@ -361,8 +478,6 @@ class CourseRelay_Package {
 
 		$real_root    = untrailingslashit( wp_normalize_path( $real_root ) );
 		$allowed_root = $real_root . '/';
-		$blocked      = array( 'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'phtml', 'phar', 'cgi', 'pl', 'py', 'sh' );
-		$protected    = array( '.htaccess', '.user.ini', 'web.config' );
 
 		foreach ( $items as $item ) {
 			if ( '.' === $item || '..' === $item ) {
@@ -385,7 +500,7 @@ class CourseRelay_Package {
 			}
 
 			$name = strtolower( basename( $item ) );
-			if ( in_array( $name, $protected, true ) ) {
+			if ( in_array( rtrim( $name, ". \t" ), self::PROTECTED_NAMES, true ) ) {
 				wp_delete_file( $path );
 				continue;
 			}
@@ -397,8 +512,7 @@ class CourseRelay_Package {
 				continue;
 			}
 
-			$extension = strtolower( pathinfo( $name, PATHINFO_EXTENSION ) );
-			if ( $extension && in_array( $extension, $blocked, true ) ) {
+			if ( self::is_blocked_filename( $name ) ) {
 				return false;
 			}
 		}
@@ -762,7 +876,10 @@ class CourseRelay_Package {
 			if (
 				$allowed_base &&
 				$real_content_path &&
-				strpos( $real_content_path, $allowed_base ) === 0 &&
+				// Compare with a trailing separator so ".../courserelay2" cannot
+				// pass as being inside ".../courserelay".
+				strpos( trailingslashit( wp_normalize_path( $real_content_path ) ), trailingslashit( wp_normalize_path( $allowed_base ) ) ) === 0 &&
+				$real_content_path !== $allowed_base &&
 				is_dir( $real_content_path )
 			) {
 				self::rmdir_recursive( $real_content_path );

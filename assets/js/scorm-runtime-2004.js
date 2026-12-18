@@ -37,24 +37,163 @@
 		return parts.join( '&' );
 	}
 
+	// ── Completion notice to the lesson page ────────────────────────────────────
+	// See scorm-runtime-12.js: the lesson page re-checks with the server before
+	// acting, so this notice is only a prompt, never trusted on its own.
+	var notified = false;
+
+	function notifyCompleted() {
+		if (notified) {
+			return;
+		}
+		notified = true;
+		var msg = {
+			courserelay_completed: true,
+			content_id: COURSERELAY.content_id,
+			post_id: COURSERELAY.post_id
+		};
+		if (w.parent && w.parent !== w && COURSERELAY.parent_origin) {
+			try {
+				w.parent.postMessage( msg, COURSERELAY.parent_origin );
+			} catch (e) {}
+		}
+		if (typeof BroadcastChannel !== 'undefined') {
+			try {
+				var channel = new BroadcastChannel( 'courserelay' );
+				channel.postMessage( msg );
+				channel.close();
+			} catch (e) {}
+		}
+	}
+
+	function handleResponse(xhr) {
+		if (xhr.status !== 200 || ! xhr.responseText) {
+			return;
+		}
+		try {
+			var res = JSON.parse( xhr.responseText );
+			if (res && res.completed) {
+				notifyCompleted();
+			}
+		} catch (e) {}
+	}
+
+	// sendBeacon is the only request a browser reliably delivers while a page is
+	// closing: Chrome blocks synchronous XHR there, which is what Finish uses.
+	function sendBeacon(body) {
+		try {
+			return !! ( w.navigator && w.navigator.sendBeacon &&
+				w.navigator.sendBeacon( ajaxUrl, new Blob( [ body ], { type: 'application/x-www-form-urlencoded; charset=UTF-8' } ) ) );
+		} catch (e) {
+			return false;
+		}
+	}
+
 	function sendAjax(action, async) {
-		var xhr = new XMLHttpRequest();
-		xhr.open( 'POST', ajaxUrl, async !== false );
+		var isAsync = async !== false;
+		var body    = buildPostBody( action );
+		var xhr     = new XMLHttpRequest();
+		xhr.open( 'POST', ajaxUrl, isAsync );
 		xhr.setRequestHeader( 'Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8' );
-		xhr.send( buildPostBody( action ) );
+		if (isAsync) {
+			xhr.onload = function () {
+				handleResponse( xhr );
+			};
+		}
+		try {
+			xhr.send( body );
+		} catch (e) {
+			// Synchronous request refused (page closing): send it as a beacon.
+			if ( ! isAsync) {
+				sendBeacon( body );
+			}
+			return xhr;
+		}
+		if ( ! isAsync) {
+			if (xhr.status === 200) {
+				handleResponse( xhr );
+			} else {
+				sendBeacon( body );
+			}
+		}
 		return xhr;
 	}
 
-	function scheduleCommit() {
-		if (commitTimer) {
-			clearTimeout( commitTimer );
+	// ── Commit scheduling ───────────────────────────────────────────────────────
+	// Content can call Commit many times a second. Each commit is a full
+	// WordPress request, so: send at most one at a time, at most one every
+	// MIN_COMMIT_GAP ms, and skip it when the data matches what the server last
+	// saved. Finish/Terminate still saves synchronously, and leaving the page
+	// sends any unsaved data, so batching never loses progress.
+	var MIN_COMMIT_GAP = 2000;
+	var MAX_RETRIES    = 3;
+	var commitInFlight = false;
+	var commitQueued   = false;
+	var lastSentAt     = 0;
+	var lastSavedBody  = null;
+	var failures       = 0;
+
+	function requestCommit(delay) {
+		if (finished || commitTimer) {
+			return;
 		}
-		commitTimer = setTimeout(
+		var wait = Math.max( delay || 0, lastSentAt + MIN_COMMIT_GAP - Date.now(), 0 );
+		commitTimer = setTimeout( flushCommit, wait );
+	}
+
+	function flushCommit() {
+		commitTimer = null;
+		if (finished) {
+			return;
+		}
+		if (commitInFlight) {
+			commitQueued = true;
+			return;
+		}
+		var body = buildPostBody( 'courserelay_commit' );
+		if (body === lastSavedBody) {
+			return;
+		}
+		commitInFlight = true;
+		lastSentAt     = Date.now();
+		var xhr        = new XMLHttpRequest();
+		xhr.open( 'POST', ajaxUrl, true );
+		xhr.setRequestHeader( 'Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8' );
+		xhr.onloadend = function () {
+			commitInFlight = false;
+			if (xhr.status === 200) {
+				lastSavedBody = body;
+				failures      = 0;
+				handleResponse( xhr );
+			} else if (failures < MAX_RETRIES) {
+				failures++;
+				commitQueued = true;
+			}
+			if (commitQueued) {
+				commitQueued = false;
+				requestCommit( 0 );
+			}
+		};
+		try {
+			xhr.send( body );
+		} catch (e) {
+			commitInFlight = false;
+		}
+	}
+
+	// Leaving the page without Finish/Terminate: send what has not been saved.
+	if (w.addEventListener) {
+		w.addEventListener(
+			'pagehide',
 			function () {
-				commitTimer = null;
-				sendAjax( 'courserelay_commit', true );
-			},
-			500
+				if (finished) {
+					return;
+				}
+				var body = buildPostBody( 'courserelay_commit' );
+				if (body !== lastSavedBody) {
+					sendBeacon( body );
+				}
+			}
 		);
 	}
 
@@ -115,7 +254,9 @@
 			}
 			cache[element] = value;
 
-			// Stop flood after terminal completion/success status
+			// Save promptly the first time the package reports a final status, so
+			// the lesson unlocks. Later changes (such as the video position while a
+			// learner rewatches) keep saving through the commit scheduler.
 			var completionKey  = 'cmi.completion_status';
 			var successKey     = 'cmi.success_status';
 			var doneCompletion = { 'completed': true };
@@ -123,34 +264,22 @@
 			var isDone         = ( cache[completionKey] && doneCompletion[ cache[completionKey] ] ) ||
 						( cache[successKey] && doneSuccess[ cache[successKey] ] );
 
-			if (isDone) {
-				if ( ! COURSERELAY._completion_commit_sent) {
-					COURSERELAY._completion_commit_sent = true;
-					if (commitTimer) {
-						clearTimeout( commitTimer );
-					}
-					commitTimer = setTimeout(
-						function () {
-							commitTimer = null;
-							sendAjax( 'courserelay_commit', true );
-						},
-						2000
-					);
-				}
+			if (isDone && ! COURSERELAY._completion_commit_sent) {
+				COURSERELAY._completion_commit_sent = true;
+				snapshotCache();
+				requestCommit( 500 );
 				return 'true';
 			}
 
 			if (shouldCommit()) {
 				snapshotCache();
-				scheduleCommit();
+				requestCommit( 500 );
 			}
 			return 'true';
 		},
 
 		Commit: function (param) {
-			if (commitTimer) {
-				clearTimeout( commitTimer ); commitTimer = null; }
-			sendAjax( 'courserelay_commit', true );
+			requestCommit( 0 );
 			return 'true';
 		},
 
